@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react"
-import Parser from "rss-parser"
 
 import "~/lib/style.css"
 
@@ -15,36 +14,149 @@ import {
   CardTitle,
 } from "~/lib/components/Card"
 import { useDark } from "~/lib/hooks/use-dark"
-import { fetchRSSContent } from "~/lib/utils"
 import RSSItem from "~/popup/RSSItem"
 
-const parser = new Parser()
+type PreviewItem = {
+  link?: string
+  title?: string
+  pubDate?: string
+  content?: string
+  "content:encoded"?: string
+}
+
+type PreviewFeed = {
+  title?: string
+  description?: string
+  link?: string
+  image?: {
+    url?: string
+  }
+  items?: PreviewItem[]
+}
+
+function getElementName(element: Element) {
+  return (element.localName || element.tagName).toLowerCase()
+}
+
+function getChildElements(node: Node) {
+  return Array.from(node.childNodes).filter(
+    (child): child is Element => child.nodeType === Node.ELEMENT_NODE,
+  )
+}
+
+function getChildrenByName(node: Node, names: string[]) {
+  return getChildElements(node).filter((child) =>
+    names.includes(getElementName(child)),
+  )
+}
+
+function getChildByName(node: Node, names: string[]) {
+  return getChildrenByName(node, names)[0]
+}
+
+function getText(node?: Element) {
+  return node?.textContent?.trim() || undefined
+}
+
+function getLink(node: Node) {
+  const links = getChildrenByName(node, ["link"])
+  const link =
+    links.find((item) => !item.getAttribute("rel")) ||
+    links.find((item) => item.getAttribute("rel") === "alternate") ||
+    links[0]
+
+  return link?.getAttribute("href")?.trim() || getText(link)
+}
+
+function parseRSSItem(item: Element): PreviewItem {
+  return {
+    title: getText(getChildByName(item, ["title"])),
+    link: getLink(item),
+    pubDate:
+      getText(getChildByName(item, ["pubdate"])) ||
+      getText(getChildByName(item, ["published", "updated"])),
+    content: getText(
+      getChildByName(item, ["description", "summary", "content"]),
+    ),
+    "content:encoded": getText(getChildByName(item, ["encoded"])),
+  }
+}
+
+function parseFeedContent(content: string): PreviewFeed {
+  const document = new DOMParser().parseFromString(content, "text/xml")
+  if (document.querySelector("parsererror")) {
+    throw new Error("Unable to parse feed XML")
+  }
+
+  const root = document.documentElement
+  const rootName = getElementName(root)
+
+  if (rootName === "rss" || rootName === "rdf") {
+    const channel = getChildByName(root, ["channel"])
+    if (!channel) {
+      throw new Error("Invalid RSS feed")
+    }
+
+    return {
+      title: getText(getChildByName(channel, ["title"])),
+      description: getText(getChildByName(channel, ["description"])),
+      link: getLink(channel),
+      image: {
+        url: getText(
+          getChildByName(getChildByName(channel, ["image"]), ["url"]),
+        ),
+      },
+      items: getChildrenByName(channel, ["item"]).map(parseRSSItem),
+    }
+  }
+
+  if (rootName === "feed") {
+    return {
+      title: getText(getChildByName(root, ["title"])),
+      description:
+        getText(getChildByName(root, ["subtitle", "tagline"])) ||
+        getText(getChildByName(root, ["description"])),
+      link: getLink(root),
+      image: {
+        url:
+          getText(getChildByName(root, ["logo", "icon"])) ||
+          getText(getChildByName(getChildByName(root, ["image"]), ["url"])),
+      },
+      items: getChildrenByName(root, ["entry"]).map(parseRSSItem),
+    }
+  }
+
+  throw new Error("Unsupported feed format")
+}
 
 function PreviewPage() {
   useDark()
 
   const url = new URLSearchParams(window.location.search).get("url")
 
-  const [parsed, setParsed] = useState<
-    | Parser.Output<{
-        [key: string]: any
-      }>
-    | undefined
-  >()
-  const [error, setError] = useState<Event>()
+  const [parsed, setParsed] = useState<PreviewFeed>()
+  const [error, setError] = useState<Error>()
 
   useEffect(() => {
     const run = async () => {
       try {
-        let content = await fetchRSSContent(url)
-        const result = await parser.parseString(content)
-        setParsed(result)
+        if (!url) {
+          throw new Error("Missing preview URL")
+        }
+
+        const response = await fetch(url)
+        if (!response.ok) {
+          throw new Error(`Failed to fetch feed: ${response.status}`)
+        }
+
+        const content = await response.text()
+        setParsed(parseFeedContent(content))
       } catch (error) {
-        setError(error)
+        setError(error instanceof Error ? error : new Error(String(error)))
       }
     }
     run()
-  }, [])
+  }, [url])
 
   return (
     <div className="max-w-screen-lg mx-auto py-16 text-base space-y-8">
